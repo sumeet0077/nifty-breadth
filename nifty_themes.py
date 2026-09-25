@@ -174,7 +174,7 @@ THEMES = {
     ],
     # 34
     "Textiles": [
-        "PAGEIND.NS", "ABFRL.NS", "KPRMILL.NS", "TRIDENT.NS", "WELSPUNLIV.NS", "LUXIND.NS", "PGIL.NS"
+        "PAGEIND.NS", "ABFRL.NS", "GOKEX.NS", "KPRMILL.NS", "TRIDENT.NS", "WELSPUNLIV.NS", "LUXIND.NS", "PGIL.NS"
     ],
     # 35
     "Paints": [
