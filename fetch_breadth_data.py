@@ -174,8 +174,8 @@ def fetch_historical_data(tickers, start_date="2014-01-01"):
         # We only need trade_date, symbol, and close to build our history tables
         columns_to_read = ['trade_date', 'symbol', 'series', close_col]
         
-        # Filter for our specific symbols AND dates >= start_date AND series in ['EQ', 'BE', 'ST', 'SM']
-        filter_expr = (ds.field('symbol').isin(expanded_tickers)) & (ds.field('trade_date') >= pa.scalar(start_dt)) & (ds.field('series').isin(['EQ', 'BE', 'ST', 'SM']))
+        # Filter for our specific symbols AND dates >= start_date AND series in ['EQ', 'BE', 'ST', 'SM', 'RR']
+        filter_expr = (ds.field('symbol').isin(expanded_tickers)) & (ds.field('trade_date') >= pa.scalar(start_dt)) & (ds.field('series').isin(['EQ', 'BE', 'ST', 'SM', 'RR']))
         
         # Read the filtered table
         table = dataset.to_table(columns=columns_to_read, filter=filter_expr)
