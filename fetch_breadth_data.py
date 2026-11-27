@@ -129,6 +129,18 @@ def fetch_historical_data(tickers, start_date="2014-01-01"):
         "AKZOINDIA": ["JSWDULUX"],   # AkzoNobel India -> JSW Dulux (Apr 2026)
     }
 
+    # Dynamically augment with official NSE symbol change & rebrand registry
+    from nifty_themes import load_terminal_symbol_map
+    _tmap = load_terminal_symbol_map()
+    for _old_sym, _new_sym in _tmap.items():
+        # Preserve LTI/LTM -> LTIM direction for stitched_ltm_history.csv without creating an LTM <-> LTIM cycle
+        if _old_sym in ("LTI", "LTIM", "LTM") or _new_sym in ("LTI", "LTIM", "LTM"):
+            continue
+        if _old_sym not in SYMBOL_ALIASES:
+            SYMBOL_ALIASES[_old_sym] = [_new_sym]
+        elif _new_sym not in SYMBOL_ALIASES[_old_sym]:
+            SYMBOL_ALIASES[_old_sym].append(_new_sym)
+
     # ── Price Scaling for Demergers & Bonus Adjustments ────────────────
     # Maps (OLD_SYMBOL, NEW_SYMBOL) -> Scaling Factor
     # Calibrated to match market-accurate adjusted prices (e.g. Google Finance)
@@ -174,8 +186,8 @@ def fetch_historical_data(tickers, start_date="2014-01-01"):
         # We only need trade_date, symbol, and close to build our history tables
         columns_to_read = ['trade_date', 'symbol', 'series', close_col]
         
-        # Filter for our specific symbols AND dates >= start_date AND series in ['EQ', 'BE', 'ST', 'SM', 'RR']
-        filter_expr = (ds.field('symbol').isin(expanded_tickers)) & (ds.field('trade_date') >= pa.scalar(start_dt)) & (ds.field('series').isin(['EQ', 'BE', 'ST', 'SM', 'RR']))
+        # Filter for our specific symbols AND dates >= start_date across equity/suspended/SME series
+        filter_expr = (ds.field('symbol').isin(expanded_tickers)) & (ds.field('trade_date') >= pa.scalar(start_dt)) & (ds.field('series').isin(['EQ', 'BE', 'BZ', 'ST', 'SM', 'SZ', 'RR']))
         
         # Read the filtered table
         table = dataset.to_table(columns=columns_to_read, filter=filter_expr)
@@ -216,9 +228,22 @@ def fetch_historical_data(tickers, start_date="2014-01-01"):
             
         # Reconstruct the expected 'TICKER.NS' strings to perfectly match downstream pipeline
         df['ticker_with_suffix'] = df['symbol'].astype(str) + '.NS'
-        
+        if 'series' in df.columns:
+            _series_prio = {'EQ': 0, 'BE': 1, 'BZ': 2, 'SM': 3, 'ST': 4, 'SZ': 5, 'RR': 6}
+            df['_sprio'] = df['series'].map(_series_prio).fillna(99)
+            df = (
+                df.dropna(subset=['adj_close'])
+                .sort_values(['trade_date', 'ticker_with_suffix', '_sprio'])
+                .drop_duplicates(subset=['trade_date', 'ticker_with_suffix'], keep='first')
+                .drop(columns=['_sprio'])
+            )
+        else:
+            df = df.dropna(subset=['adj_close']).drop_duplicates(
+                subset=['trade_date', 'ticker_with_suffix'], keep='first'
+            )
+
         # Pivot the dataframe so that we get a Date Index with Ticker columns containing Adj Close
-        pivot_df = df.pivot_table(index='trade_date', columns='ticker_with_suffix', values='adj_close')
+        pivot_df = df.pivot(index='trade_date', columns='ticker_with_suffix', values='adj_close')
         pivot_df.index.name = 'Date'
         
         # Ensure the index is timezone-naive just to be safe
@@ -714,6 +739,8 @@ def main():
     # 2. Fetch data ONCE
     # 3. Process individually
     
+    from nifty_themes import load_terminal_symbol_map, resolve_master_column
+    tmap = load_terminal_symbol_map()
     all_tickers = set()
     task_map = {} # Name -> [Tickers]
     
@@ -721,8 +748,9 @@ def main():
     for name, filename in all_tasks:
         tickers = get_index_tickers(name)
         if tickers:
-            task_map[name] = tickers
-            all_tickers.update(tickers)
+            resolved_tickers = list(dict.fromkeys(resolve_master_column(t, tmap) for t in tickers))
+            task_map[name] = resolved_tickers
+            all_tickers.update(resolved_tickers)
         else:
             print(f"Warning: No tickers found for {name}")
 
