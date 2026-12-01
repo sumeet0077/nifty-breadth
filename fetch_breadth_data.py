@@ -96,6 +96,29 @@ def get_index_tickers(index_name):
         
     return []
 
+def _inject_stitched_history(full_data: pd.DataFrame, ticker: str, csv_path: str) -> pd.DataFrame:
+    """Backfill historical prices for a renamed/demerged ticker aligned strictly to NSE trading dates."""
+    if ticker not in full_data.columns or not os.path.exists(csv_path):
+        return full_data
+    try:
+        with open(csv_path, "r") as f:
+            first_line = f.readline().strip()
+        if first_line.startswith("Price"):
+            stitched_df = pd.read_csv(csv_path, skiprows=3, names=["Date", "Close"])
+        else:
+            stitched_df = pd.read_csv(csv_path)
+        stitched_df["Date"] = pd.to_datetime(stitched_df["Date"])
+        stitched_df = stitched_df.dropna(subset=["Date", "Close"]).drop_duplicates(subset=["Date"], keep="last")
+        stitched_df.set_index("Date", inplace=True)
+        # Reindex onto NSE parquet dates instead of unioning so Yahoo Finance holiday rows are never added
+        aligned_series = stitched_df["Close"].reindex(full_data.index)
+        full_data[ticker] = full_data[ticker].combine_first(aligned_series)
+        print(f"Injected {int(aligned_series.notna().sum())} calendar-aligned rows for {ticker}")
+    except Exception as e:
+        print(f"Error injecting stitched {ticker} data: {e}")
+    return full_data
+
+
 def fetch_historical_data(tickers, start_date="2014-01-01"):
     """Fetch historical data for tickers using local adjusted Parquet database."""
     
@@ -297,75 +320,13 @@ def fetch_historical_data(tickers, start_date="2014-01-01"):
         print(f"Failed to scan Parquet database: {e}")
         return pd.DataFrame()
 
-    # === CUSTOM STITCHING LOGIC FOR TMPV.NS ===
-    if "TMPV.NS" in full_data.columns and os.path.exists("stitched_tmpv_history.csv"):
-        print("Injecting stitched history for TMPV.NS...")
-        try:
-            stitched_df = pd.read_csv("stitched_tmpv_history.csv")
-            stitched_df['Date'] = pd.to_datetime(stitched_df['Date'])
-            stitched_df.set_index('Date', inplace=True)
-            stitched_series = stitched_df['Close']
-            
-            # Reindex full_data to include older dates from stitched series if needed
-            full_data = full_data.reindex(full_data.index.union(stitched_series.index))
-            
-            # Combine stitched data with live data (live data takes precedence)
-            full_data['TMPV.NS'] = full_data['TMPV.NS'].combine_first(stitched_series)
-            
-            # Sort again after union
-            full_data.sort_index(inplace=True)
-            print(f"Injected {len(stitched_series)} rows for TMPV.NS")
-            
-        except Exception as e:
-            print(f"Error injecting stitched TMPV data: {e}")
+    for stitched_ticker, stitched_csv in (
+        ("TMPV.NS", "stitched_tmpv_history.csv"),
+        ("KWIL.NS", "stitched_kwil_history.csv"),
+        ("LTIM.NS", "stitched_ltm_history.csv"),
+    ):
+        full_data = _inject_stitched_history(full_data, stitched_ticker, stitched_csv)
 
-    # === CUSTOM STITCHING LOGIC FOR KWIL.NS ===
-    if "KWIL.NS" in full_data.columns and os.path.exists("stitched_kwil_history.csv"):
-        print("Injecting stitched history for KWIL.NS...")
-        try:
-            stitched_df = pd.read_csv("stitched_kwil_history.csv")
-            stitched_df['Date'] = pd.to_datetime(stitched_df['Date'])
-            stitched_df.set_index('Date', inplace=True)
-            stitched_series = stitched_df['Close']
-            
-            full_data = full_data.reindex(full_data.index.union(stitched_series.index))
-            full_data['KWIL.NS'] = full_data['KWIL.NS'].combine_first(stitched_series)
-            
-            full_data.sort_index(inplace=True)
-            print(f"Injected {len(stitched_series)} rows for KWIL.NS")
-            
-        except Exception as e:
-            print(f"Error injecting stitched KWIL data: {e}")
-    # ==========================================
-
-    # === CUSTOM STITCHING LOGIC FOR LTIM.NS (formerly LTI.NS) ===
-    if "LTIM.NS" in full_data.columns and os.path.exists("stitched_ltm_history.csv"):
-        print("Injecting stitched history for LTIM.NS (from LTI.NS)...")
-        try:
-            # Check if CSV has the standard Date,Close header or the non-standard Price,Close header
-            with open("stitched_ltm_history.csv", "r") as f:
-                first_line = f.readline().strip()
-                
-            if first_line.startswith("Price"):
-                # Handle non-standard format: Skip first 3 rows (Price, Ticker, Date)
-                stitched_df = pd.read_csv("stitched_ltm_history.csv", skiprows=3, names=["Date", "Close"])
-            else:
-                stitched_df = pd.read_csv("stitched_ltm_history.csv")
-                
-            stitched_df['Date'] = pd.to_datetime(stitched_df['Date'])
-            stitched_df.set_index('Date', inplace=True)
-            stitched_series = stitched_df['Close']
-            
-            full_data = full_data.reindex(full_data.index.union(stitched_series.index))
-            full_data['LTIM.NS'] = full_data['LTIM.NS'].combine_first(stitched_series)
-            
-            full_data.sort_index(inplace=True)
-            print(f"Injected {len(stitched_series)} rows for LTIM.NS")
-            
-        except Exception as e:
-            print(f"Error injecting stitched LTIM data: {e}")
-    # ==========================================
-    
     return full_data
 
 def calculate_breadth(full_data):
@@ -762,6 +723,10 @@ def main():
         print("CRITICAL: No data fetched at all. Exiting with Error.")
         sys.exit(1)
 
+    # Drop any holiday/settlement outlier dates where virtually no NSE stocks traded
+    min_universe_active = max(10, int(master_data.shape[1] * 0.05))
+    master_data = master_data[master_data.notna().sum(axis=1) >= min_universe_active]
+
     print("Fetching benchmark data for RS calculations (^NSEI)...")
     nifty_data = yf.download("^NSEI", start="2023-01-01", group_by="ticker", threads=False)
 
@@ -770,6 +735,7 @@ def main():
 
     # Store detailed status for UI
     market_details = {}
+    nifty50_valid_dates = None
     
     # Process each task using Master Data
     print("\nProcessing Breadth for all groups...")
@@ -796,6 +762,10 @@ def main():
                 continue
                 
             breadth_df, above_list, below_list, new_stock_list = calculate_breadth(subset_data)
+            if filename == "market_breadth_nifty50.csv":
+                nifty50_valid_dates = breadth_df.index
+            elif nifty50_valid_dates is not None and not nifty50_valid_dates.empty:
+                breadth_df = breadth_df.loc[breadth_df.index.intersection(nifty50_valid_dates)]
             breadth_df.to_csv(filename)
             print(f"Saved {filename} ({name})")
             
